@@ -1127,17 +1127,41 @@ pub fn run_wayland_window(
             let _ = conn.flush();
 
             if let Some(guard) = conn.prepare_read() {
-                let fd = guard.connection_fd().as_raw_fd();
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 8) };
-                if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                    let _ = guard.read();
+                let wl_fd = guard.connection_fd().as_raw_fd();
+                if let Some(wake_fd) = mailbox.wake_fd() {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: wl_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+                    if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+                        let _ = guard.read();
+                    } else {
+                        drop(guard);
+                    }
+                    if rc > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+                        mailbox.drain_wake();
+                    }
                 } else {
-                    drop(guard);
+                    let mut pfd = libc::pollfd {
+                        fd: wl_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 8) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let _ = guard.read();
+                    } else {
+                        drop(guard);
+                    }
                 }
             }
             event_queue

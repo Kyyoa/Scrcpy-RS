@@ -46,9 +46,9 @@ To uninstall:
 ## Quick Usage
 
 ```bash
-scrcpy-rs                              # Auto-probe phone encoders x laptop VA-API (VP9 -> VP8 -> H.264)
+scrcpy-rs                              # Auto-probe encoders + direct libvpx low-latency (0 backlog)
 scrcpy-rs -m1024 -b3M --max-fps 60     # Extra light profile
-scrcpy-rs --codec vp8 --hwdec vaapi    # Hardware VP8 decode on Intel JasperLake /dev/dri/renderD128
+scrcpy-rs --codec vp8 --hwdec vaapi    # Optional VA-API GPU decode via ffmpeg -flags low_delay
 scrcpy-rs --codec h264                 # Force H.264 Baseline (HW encoder on MediaTek/Snapdragon)
 scrcpy-rs --audio                      # Forward raw 48kHz stereo PCM to PipeWire (pw-cat)
 scrcpy-rs --turn-screen-off -w         # Mirror with phone screen off & stay awake

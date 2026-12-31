@@ -275,7 +275,7 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scrcpy-rs"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "glow",
  "khronos-egl",

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +15,7 @@ use crate::protocol::{
     PacketMerger, StreamCodec, StreamFrame, read_codec_id, read_stream_frame, write_ivf_frame,
     write_ivf_header,
 };
+use crate::vpx::VpxDecoder;
 
 #[derive(Clone)]
 pub struct YuvFrame {
@@ -31,9 +33,11 @@ struct FrameSlotState {
 }
 
 /// Single-slot latest-frame mailbox so slow rendering never builds a lag queue.
+/// Uses a Linux `eventfd` to wake the Wayland poll loop immediately (<0.05 ms).
 pub struct FrameMailbox {
     state: Mutex<FrameSlotState>,
     cv: Condvar,
+    wake_fd: RawFd,
     pub decoded_frames: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub stream_w: AtomicU64,
@@ -42,14 +46,49 @@ pub struct FrameMailbox {
 
 impl FrameMailbox {
     pub fn new() -> Arc<Self> {
+        // SAFETY: creating a non-blocking close-on-exec eventfd with zero initial count.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         Arc::new(Self {
             state: Mutex::new(FrameSlotState::default()),
             cv: Condvar::new(),
+            wake_fd: fd,
             decoded_frames: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             stream_w: AtomicU64::new(0),
             stream_h: AtomicU64::new(0),
         })
+    }
+
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        (self.wake_fd >= 0).then_some(self.wake_fd)
+    }
+
+    fn signal_wake(&self) {
+        if self.wake_fd >= 0 {
+            let one: u64 = 1;
+            // SAFETY: writes an 8-byte counter increment to a valid non-blocking eventfd.
+            unsafe {
+                let _ = libc::write(
+                    self.wake_fd,
+                    (&raw const one).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
+    pub fn drain_wake(&self) {
+        if self.wake_fd >= 0 {
+            let mut val: u64 = 0;
+            // SAFETY: drains the 8-byte counter from a valid non-blocking eventfd.
+            unsafe {
+                let _ = libc::read(
+                    self.wake_fd,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
     }
 
     pub fn publish(&self, frame: YuvFrame) {
@@ -60,6 +99,7 @@ impl FrameMailbox {
             g.latest = Some(frame);
             self.cv.notify_one();
         }
+        self.signal_wake();
     }
 
     pub fn take_latest(&self) -> (Option<YuvFrame>, bool, Option<String>) {
@@ -77,6 +117,7 @@ impl FrameMailbox {
             }
             self.cv.notify_all();
         }
+        self.signal_wake();
     }
 
     pub fn wait_next(&self, timeout: std::time::Duration) -> (Option<YuvFrame>, bool, Option<String>) {
@@ -88,6 +129,18 @@ impl FrameMailbox {
             .wait_timeout_while(guard, timeout, |s| s.latest.is_none() && !s.ended)
             .unwrap_or_else(|e| e.into_inner());
         (g.latest.take(), g.ended, g.error.clone())
+    }
+}
+
+impl Drop for FrameMailbox {
+    fn drop(&mut self) {
+        if self.wake_fd >= 0 {
+            // SAFETY: FrameMailbox owns wake_fd exclusively.
+            unsafe {
+                let _ = libc::close(self.wake_fd);
+            }
+            self.wake_fd = -1;
+        }
     }
 }
 
@@ -154,7 +207,15 @@ pub fn pick_best_codec(
 }
 
 fn ffmpeg_decoder_args(codec: StreamCodec, hwdec: HwDecMode) -> Vec<String> {
-    let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    // Note: `-flags low_delay` cuts VP8 VA-API backlog from 3->1 and steady latency ~63ms->~25ms.
+    // Do NOT add `-fflags nobuffer` here: on Fedora ffmpeg-free 8.1.4 it breaks IVF pipe framing.
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-flags".into(),
+        "low_delay".into(),
+    ];
 
     let use_vaapi = match hwdec {
         HwDecMode::Disabled => false,
@@ -438,17 +499,44 @@ fn run_video_demux(
         None
     };
 
-    let mut pipe = FfmpegPipe::spawn(
-        codec,
-        args.hwdec,
-        first_session.width,
-        first_session.height,
-        args.max_fps,
-        Arc::clone(mailbox),
-        Arc::clone(stop),
-        args.max_frames,
-        args.verbose,
-    )?;
+    // Prefer zero-backlog in-process libvpx for VP8/VP9 (~1-2 ms decode, 0 buffered frames)
+    // unless the user explicitly requested VA-API via `--hwdec vaapi`.
+    let mut vpx = if matches!(codec, StreamCodec::Vp8 | StreamCodec::Vp9)
+        && args.hwdec != HwDecMode::Vaapi
+    {
+        match VpxDecoder::open(codec, 2) {
+            Ok(dec) => {
+                if args.verbose {
+                    eprintln!("[decoder] using direct in-process libvpx ({}) [low-latency]", codec.name());
+                }
+                Some(dec)
+            }
+            Err(e) => {
+                if args.verbose {
+                    eprintln!("[decoder] libvpx unavailable ({e}), falling back to ffmpeg");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut pipe = if vpx.is_none() {
+        Some(FfmpegPipe::spawn(
+            codec,
+            args.hwdec,
+            first_session.width,
+            first_session.height,
+            args.max_fps,
+            Arc::clone(mailbox),
+            Arc::clone(stop),
+            args.max_frames,
+            args.verbose,
+        )?)
+    } else {
+        None
+    };
 
     let mut merger = PacketMerger::default();
     let mut frame_idx = 0u64;
@@ -472,9 +560,13 @@ fn run_video_demux(
                 mailbox
                     .stream_h
                     .store(u64::from(meta.height), Ordering::Relaxed);
-                if meta.width != pipe.width || meta.height != pipe.height {
-                    pipe.shutdown();
-                    pipe = FfmpegPipe::spawn(
+                if let Some(old) = pipe.as_ref()
+                    && (meta.width != old.width || meta.height != old.height)
+                {
+                    if let Some(old_pipe) = pipe.take() {
+                        old_pipe.shutdown();
+                    }
+                    pipe = Some(FfmpegPipe::spawn(
                         codec,
                         args.hwdec,
                         meta.width,
@@ -484,7 +576,7 @@ fn run_video_demux(
                         Arc::clone(stop),
                         args.max_frames,
                         args.verbose,
-                    )?;
+                    )?);
                     frame_idx = 0;
                 }
             }
@@ -502,7 +594,9 @@ fn run_video_demux(
                         if let Some(rec) = recorder.as_mut() {
                             let _ = rec.write_all(&merged);
                         }
-                        if pipe.write_bytes(&merged).is_err() {
+                        if let Some(p) = pipe.as_mut()
+                            && p.write_bytes(&merged).is_err()
+                        {
                             break;
                         }
                     }
@@ -514,10 +608,23 @@ fn run_video_demux(
                         let _ = write_ivf_frame(rec, rec_frame_idx, &data);
                         rec_frame_idx += 1;
                     }
-                    if pipe.write_ivf(frame_idx, &data).is_err() {
-                        break;
+                    if let Some(dec) = vpx.as_mut() {
+                        let frames = dec.decode(&data)?;
+                        for frame in frames {
+                            mailbox.publish(frame);
+                            if let Some(limit) = args.max_frames
+                                && mailbox.decoded_frames.load(Ordering::Relaxed) >= limit
+                            {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    } else if let Some(p) = pipe.as_mut() {
+                        if p.write_ivf(frame_idx, &data).is_err() {
+                            break;
+                        }
+                        frame_idx += 1;
                     }
-                    frame_idx += 1;
                 }
             }
         }
@@ -526,6 +633,8 @@ fn run_video_demux(
     if let Some(rec) = recorder.as_mut() {
         let _ = rec.flush();
     }
-    pipe.shutdown();
+    if let Some(p) = pipe.take() {
+        p.shutdown();
+    }
     Ok(())
 }

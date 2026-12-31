@@ -9,6 +9,7 @@ mod keymap;
 mod protocol;
 mod renderer;
 mod server;
+mod vpx;
 
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
