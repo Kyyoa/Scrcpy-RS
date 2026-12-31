@@ -1,0 +1,9 @@
+/target
+*.jar
+scrcpy-server*
+*.mkv
+*.mp4
+*.yuv
+*.h264
+*.ivf
+.DS_Store
