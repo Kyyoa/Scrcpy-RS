@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use config::{APP_VERSION, Action, Config, SCRCPY_VERSION, help_text};
-use decoder::{FrameMailbox, VideoRunnerArgs, resolve_auto_codec, spawn_video_demux_thread};
+use config::{APP_VERSION, Action, Config, SCRCPY_VERSION, VideoCodecChoice, help_text};
+use decoder::{FrameMailbox, VideoRunnerArgs, pick_best_codec, spawn_video_demux_thread};
 use error::Result;
 use protocol::{ControlMessage, DeviceMessage, read_device_message, read_device_name};
 use renderer::{ControlSender, WindowOptions, run_wayland_window};
@@ -110,6 +110,23 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        Action::ListMdns => {
+            let out = adb::list_mdns_services()?;
+            println!("{out}");
+            return Ok(());
+        }
+        Action::Pair { endpoint, code } => {
+            let msg = adb::pair_wireless(&endpoint, &code)?;
+            println!("{msg}");
+            return Ok(());
+        }
+        Action::ListEncoders => {
+            let server_path = server::ensure_server_binary(cfg.server_path.as_deref(), cfg.verbose)?;
+            let serial = adb::pick_serial(cfg.serial.as_deref(), cfg.device_select)?;
+            let raw = adb::query_device_encoders_raw(&serial, &server_path, cfg.verbose)?;
+            print!("{raw}");
+            return Ok(());
+        }
         Action::FetchServer => {
             let path = server::ensure_server_binary(cfg.server_path.as_deref(), true)?;
             println!("{}", path.display());
@@ -118,34 +135,54 @@ fn run() -> Result<()> {
         Action::Run => {}
     }
 
-    let resolved_codec = resolve_auto_codec(cfg.codec, cfg.hwdec);
-    if cfg.verbose {
-        eprintln!(
-            "[scrcpy-rs] codec={} hwdec={:?} max_size={} bit_rate={} max_fps={}",
-            resolved_codec.as_server_name(),
-            cfg.hwdec,
-            cfg.max_size,
-            cfg.bit_rate,
-            cfg.max_fps
-        );
-    }
-
-    let mut streams = if cfg.no_adb {
-        let ep = cfg
-            .host_override
-            .as_deref()
-            .unwrap_or("127.0.0.1:27183");
-        adb::connect_direct(ep, cfg.audio, cfg.control)?
+    let (mut streams, resolved_codec) = if cfg.no_adb {
+        let resolved = pick_best_codec(cfg.codec, cfg.hwdec, &[]);
+        let ep = cfg.host_override.as_deref().unwrap_or("127.0.0.1:27183");
+        (adb::connect_direct(ep, cfg.audio, cfg.control)?, resolved)
     } else {
-        if let Some(ip_port) = &cfg.tcpip {
-            adb::connect_tcpip(ip_port)?;
-        }
         let server_path = server::ensure_server_binary(cfg.server_path.as_deref(), cfg.verbose)?;
-        let serial = adb::pick_serial(cfg.serial.as_deref())?;
+        let serial = match &cfg.tcpip {
+            Some(Some(ep)) => adb::connect_tcpip(ep)?,
+            Some(None) => {
+                let usb_serial = adb::pick_serial(cfg.serial.as_deref(), config::DeviceSelect::Usb)?;
+                adb::switch_usb_to_tcpip(&usb_serial, cfg.verbose)?
+            }
+            None => adb::pick_serial(cfg.serial.as_deref(), cfg.device_select)?,
+        };
         if cfg.verbose {
             eprintln!("[adb] selected device: {serial}");
         }
-        adb::start_and_connect(&cfg, &serial, resolved_codec, &server_path)?
+
+        let (resolved, already_pushed) = if cfg.codec == VideoCodecChoice::Auto {
+            let raw = adb::query_device_encoders_raw(&serial, &server_path, cfg.verbose)?;
+            let dev_codecs = adb::parse_video_encoders(&raw);
+            let picked = pick_best_codec(cfg.codec, cfg.hwdec, &dev_codecs);
+            if cfg.verbose {
+                eprintln!(
+                    "[scrcpy-rs] device encoders={:?} -> auto picked={}",
+                    dev_codecs,
+                    picked.as_server_name()
+                );
+            }
+            (picked, true)
+        } else {
+            (cfg.codec, false)
+        };
+
+        if cfg.verbose {
+            eprintln!(
+                "[scrcpy-rs] codec={} hwdec={:?} max_size={} bit_rate={} max_fps={}",
+                resolved.as_server_name(),
+                cfg.hwdec,
+                cfg.max_size,
+                cfg.bit_rate,
+                cfg.max_fps
+            );
+        }
+        (
+            adb::start_and_connect(&cfg, &serial, resolved, &server_path, already_pushed)?,
+            resolved,
+        )
     };
 
     let video_stream = streams

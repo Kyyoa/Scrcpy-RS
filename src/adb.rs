@@ -5,11 +5,12 @@ use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, SCRCPY_VERSION, TunnelMode, VideoCodecChoice};
+use crate::config::{Config, DeviceSelect, SCRCPY_VERSION, TunnelMode, VideoCodecChoice};
 use crate::env_clean::scrubbed_command;
 use crate::error::{Result, ScrcpyError};
 
 pub const DEVICE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
+pub const DEFAULT_ADB_TCP_PORT: u16 = 5555;
 
 #[derive(Debug, Clone)]
 pub struct AdbDevice {
@@ -65,24 +66,190 @@ pub fn list_devices() -> Result<Vec<AdbDevice>> {
     Ok(devices)
 }
 
-pub fn connect_tcpip(endpoint: &str) -> Result<()> {
+pub fn is_tcpip_serial(serial: &str) -> bool {
+    serial.contains(':') || serial.starts_with("adb-") && serial.contains("._adb-tls-connect")
+}
+
+pub fn list_mdns_services() -> Result<String> {
     let out = scrubbed_command("adb")
-        .args(["connect", endpoint])
+        .args(["mdns", "services"])
+        .output()
+        .map_err(|e| ScrcpyError::Adb(format!("failed to run adb mdns services: {e}")))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn pair_wireless(endpoint: &str, code: &str) -> Result<String> {
+    validate_server_param(endpoint)?;
+    validate_server_param(code)?;
+    let out = scrubbed_command("adb")
+        .args(["pair", endpoint, code])
+        .output()
+        .map_err(|e| ScrcpyError::Adb(format!("failed to run adb pair: {e}")))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() || combined.to_ascii_lowercase().contains("failed") {
+        return Err(ScrcpyError::Adb(format!("adb pair failed: {combined}")));
+    }
+    Ok(combined)
+}
+
+pub fn normalize_tcpip_endpoint(raw: &str) -> (String, bool) {
+    let (force, addr) = match raw.strip_prefix('+') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, raw.trim()),
+    };
+    let endpoint = if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("{addr}:{DEFAULT_ADB_TCP_PORT}")
+    };
+    (endpoint, force)
+}
+
+pub fn connect_tcpip(raw_endpoint: &str) -> Result<String> {
+    let (endpoint, force) = normalize_tcpip_endpoint(raw_endpoint);
+    validate_server_param(&endpoint)?;
+    if force {
+        let _ = scrubbed_command("adb")
+            .args(["disconnect", &endpoint])
+            .output();
+    }
+    let out = scrubbed_command("adb")
+        .args(["connect", &endpoint])
         .output()
         .map_err(|e| ScrcpyError::Adb(format!("failed to run adb connect: {e}")))?;
     let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || msg.to_ascii_lowercase().contains("failed") {
-        return Err(ScrcpyError::Adb(format!("adb connect {endpoint} failed: {msg}")));
+    let lower = msg.to_ascii_lowercase();
+    if !out.status.success() || lower.contains("failed") || lower.contains("cannot connect") {
+        return Err(ScrcpyError::Adb(format!(
+            "adb connect {endpoint} failed: {msg}"
+        )));
     }
-    Ok(())
+    Ok(endpoint)
 }
 
-pub fn pick_serial(requested: Option<&str>) -> Result<String> {
+pub fn get_device_ip(serial: &str) -> Result<String> {
+    let out = scrubbed_command("adb")
+        .args(["-s", serial, "shell", "ip", "-4", "addr", "show", "wlan0"])
+        .output()
+        .map_err(|e| ScrcpyError::Adb(format!("failed to query device IP: {e}")))?;
+    if let Some(ip) = extract_ipv4_from_ip_addr(&String::from_utf8_lossy(&out.stdout)) {
+        return Ok(ip);
+    }
+    let route = scrubbed_command("adb")
+        .args(["-s", serial, "shell", "ip", "route"])
+        .output()
+        .map_err(|e| ScrcpyError::Adb(format!("failed to query ip route: {e}")))?;
+    if let Some(ip) = extract_ipv4_from_ip_route(&String::from_utf8_lossy(&route.stdout)) {
+        return Ok(ip);
+    }
+    Err(ScrcpyError::Adb(
+        "could not detect device Wi-Fi IP (ensure phone is connected to Wi-Fi)".into(),
+    ))
+}
+
+fn extract_ipv4_from_ip_addr(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("inet ") {
+            let cidr = rest.split_whitespace().next()?;
+            let ip = cidr.split('/').next()?;
+            if !ip.starts_with("127.") {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_ipv4_from_ip_route(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let Some(pos) = parts.iter().position(|&p| p == "src")
+            && let Some(ip) = parts.get(pos + 1)
+            && !ip.starts_with("127.")
+        {
+            return Some((*ip).to_string());
+        }
+    }
+    None
+}
+
+/// Switches a USB-connected Android device to ADB TCP/IP (reusing an existing
+/// `service.adb.tcp.port` if already enabled) and connects wirelessly.
+pub fn switch_usb_to_tcpip(serial: &str, verbose: bool) -> Result<String> {
+    let ip = get_device_ip(serial)?;
+    let port_out = scrubbed_command("adb")
+        .args(["-s", serial, "shell", "getprop", "service.adb.tcp.port"])
+        .output()?;
+    let existing = String::from_utf8_lossy(&port_out.stdout)
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0);
+
+    let port = if let Some(p) = existing {
+        if verbose {
+            eprintln!("[adb] TCP/IP mode already enabled on port {p}");
+        }
+        p
+    } else {
+        eprintln!("[adb] enabling TCP/IP mode on {serial} (port {DEFAULT_ADB_TCP_PORT})...");
+        let status = scrubbed_command("adb")
+            .args(["-s", serial, "tcpip", &DEFAULT_ADB_TCP_PORT.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()?;
+        if !status.success() {
+            return Err(ScrcpyError::Adb(format!(
+                "adb tcpip {DEFAULT_ADB_TCP_PORT} failed ({status})"
+            )));
+        }
+        let mut ready = false;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(250));
+            let chk = scrubbed_command("adb")
+                .args(["-s", serial, "shell", "getprop", "service.adb.tcp.port"])
+                .output();
+            if let Ok(o) = chk
+                && String::from_utf8_lossy(&o.stdout).trim() == DEFAULT_ADB_TCP_PORT.to_string()
+            {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            return Err(ScrcpyError::Adb(
+                "timed out waiting for adbd TCP/IP mode".into(),
+            ));
+        }
+        DEFAULT_ADB_TCP_PORT
+    };
+
+    let endpoint = format!("{ip}:{port}");
+    eprintln!("[adb] connecting wirelessly to {endpoint}...");
+    connect_tcpip(&endpoint)
+}
+
+pub fn pick_serial(requested: Option<&str>, select: DeviceSelect) -> Result<String> {
     if let Some(s) = requested {
         return Ok(s.to_string());
     }
     let devices = list_devices()?;
-    let ready: Vec<&AdbDevice> = devices.iter().filter(|d| d.state == "device").collect();
+    let ready: Vec<&AdbDevice> = devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .filter(|d| match select {
+            DeviceSelect::Any => true,
+            DeviceSelect::Usb => !is_tcpip_serial(&d.serial),
+            DeviceSelect::TcpIp => is_tcpip_serial(&d.serial),
+        })
+        .collect();
     match ready.as_slice() {
         [only] => Ok(only.serial.clone()),
         [] => {
@@ -92,10 +259,14 @@ pub fn pick_serial(requested: Option<&str>) -> Result<String> {
                     unauth.serial
                 )))
             } else {
-                Err(ScrcpyError::Adb(
-                    "no authorized Android device found (enable USB debugging or pass --serial)"
-                        .into(),
-                ))
+                let kind = match select {
+                    DeviceSelect::Usb => "USB ",
+                    DeviceSelect::TcpIp => "TCP/IP ",
+                    DeviceSelect::Any => "",
+                };
+                Err(ScrcpyError::Adb(format!(
+                    "no authorized {kind}Android device found (enable USB debugging, pass --serial, or use --tcpip)"
+                )))
             }
         }
         many => {
@@ -105,10 +276,49 @@ pub fn pick_serial(requested: Option<&str>) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(ScrcpyError::Adb(format!(
-                "multiple devices attached ({list}); specify one with --serial"
+                "multiple devices attached ({list}); specify --serial, -d (USB), or -e (TCP/IP)"
             )))
         }
     }
+}
+
+pub fn query_device_encoders_raw(serial: &str, server_path: &Path, verbose: bool) -> Result<String> {
+    push_server(serial, server_path, verbose)?;
+    let out = scrubbed_command("adb")
+        .args([
+            "-s",
+            serial,
+            "shell",
+            &format!("CLASSPATH={DEVICE_SERVER_PATH}"),
+            "app_process",
+            "/",
+            "com.genymobile.scrcpy.Server",
+            SCRCPY_VERSION,
+            "list_encoders=true",
+            "cleanup=false",
+            "log_level=info",
+        ])
+        .output()
+        .map_err(|e| ScrcpyError::Adb(format!("failed to probe encoders: {e}")))?;
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+pub fn parse_video_encoders(text: &str) -> Vec<String> {
+    let mut codecs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("--video-codec=") {
+            let codec = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if !codec.is_empty() && !codecs.contains(&codec) {
+                codecs.push(codec);
+            }
+        }
+    }
+    codecs
 }
 
 pub fn push_server(serial: &str, local_path: &Path, verbose: bool) -> Result<()> {
@@ -264,6 +474,13 @@ fn build_server_args(
     if resolved_codec != VideoCodecChoice::H264 {
         args.push(format!("video_codec={}", resolved_codec.as_server_name()));
     }
+    if let Some(enc) = &cfg.video_encoder {
+        validate_server_param(enc)?;
+        args.push(format!("video_encoder={enc}"));
+    }
+    if !cfg.cleanup {
+        args.push("cleanup=false".into());
+    }
     if cfg.bit_rate > 0 {
         args.push(format!("video_bit_rate={}", cfg.bit_rate));
     }
@@ -370,8 +587,8 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpS
     }
 }
 
-fn connect_forward_first(port: u16) -> Result<TcpStream> {
-    let addr = format!("127.0.0.1:{port}");
+fn connect_forward_first(host: &str, port: u16) -> Result<TcpStream> {
+    let addr = format!("{host}:{port}");
     for _ in 0..100 {
         if let Ok(mut stream) = TcpStream::connect(&addr) {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -419,12 +636,19 @@ pub fn start_and_connect(
     serial: &str,
     resolved_codec: VideoCodecChoice,
     server_path: &Path,
+    already_pushed: bool,
 ) -> Result<ConnectedStreams> {
-    push_server(serial, server_path, cfg.verbose)?;
+    if !already_pushed {
+        push_server(serial, server_path, cfg.verbose)?;
+    }
 
     let scid = generate_scid();
     let socket_name = format!("scrcpy_{scid:08x}");
-    let mut tunnel = cfg.tunnel;
+    let mut tunnel = if cfg.tunnel_host.is_some() {
+        TunnelMode::Forward
+    } else {
+        cfg.tunnel
+    };
 
     if tunnel == TunnelMode::Reverse {
         if let Err(err) = setup_reverse(serial, &socket_name, cfg.port) {
@@ -486,8 +710,10 @@ pub fn start_and_connect(
         session.video_socket_cleanup();
         (v, a, c)
     } else {
-        let addr = format!("127.0.0.1:{}", cfg.port);
-        let v = connect_forward_first(cfg.port)?;
+        let thost = cfg.tunnel_host.as_deref().unwrap_or("127.0.0.1");
+        let tport = cfg.tunnel_port.unwrap_or(cfg.port);
+        let addr = format!("{thost}:{tport}");
+        let v = connect_forward_first(thost, tport)?;
         let a = if cfg.audio {
             Some(TcpStream::connect(&addr)?)
         } else {
@@ -523,5 +749,33 @@ mod tests {
         assert!(validate_server_param("bad;rm").is_err());
         assert!(validate_server_param("$(id)").is_err());
         assert!(validate_server_param("a b").is_err());
+    }
+
+    #[test]
+    fn wireless_helpers_and_encoder_parser() {
+        assert_eq!(
+            normalize_tcpip_endpoint("192.168.18.151"),
+            ("192.168.18.151:5555".into(), false)
+        );
+        assert_eq!(
+            normalize_tcpip_endpoint("+192.168.18.151:5556"),
+            ("192.168.18.151:5556".into(), true)
+        );
+        assert!(is_tcpip_serial("192.168.18.151:5555"));
+        assert!(!is_tcpip_serial("10DDB801G4000RA"));
+
+        let sample_ip = "37: wlan0: <UP>\n    inet 192.168.18.151/24 brd 192.168.18.255";
+        assert_eq!(
+            extract_ipv4_from_ip_addr(sample_ip).as_deref(),
+            Some("192.168.18.151")
+        );
+        let sample_route = "192.168.18.0/24 dev wlan0 proto kernel scope link src 192.168.18.151";
+        assert_eq!(
+            extract_ipv4_from_ip_route(sample_route).as_deref(),
+            Some("192.168.18.151")
+        );
+
+        let enc = "[server] List of video encoders:\n    --video-codec=h264 --video-encoder=c2.mtk.avc.encoder (hw)\n    --video-codec=vp8 --video-encoder=c2.android.vp8.encoder (sw)\n";
+        assert_eq!(parse_video_encoders(enc), vec!["h264", "vp8"]);
     }
 }

@@ -46,14 +46,21 @@ To uninstall:
 ## Quick Usage
 
 ```bash
-scrcpy-rs                              # Auto-pick device & VA-API VP9 (fallback H.264)
+scrcpy-rs                              # Auto-probe phone encoders x laptop VA-API (VP9 -> VP8 -> H.264)
 scrcpy-rs -m1024 -b3M --max-fps 60     # Extra light profile
-scrcpy-rs --codec h264                 # Force H.264 Baseline (older phones without VP9 encoder)
-scrcpy-rs --codec vp9 --hwdec vaapi    # Force hardware VP9 decode via /dev/dri/renderD128
+scrcpy-rs --codec vp8 --hwdec vaapi    # Hardware VP8 decode on Intel JasperLake /dev/dri/renderD128
+scrcpy-rs --codec h264                 # Force H.264 Baseline (HW encoder on MediaTek/Snapdragon)
 scrcpy-rs --audio                      # Forward raw 48kHz stereo PCM to PipeWire (pw-cat)
 scrcpy-rs --turn-screen-off -w         # Mirror with phone screen off & stay awake
 scrcpy-rs --new-display 1280x720/160 --vd-desktop-mode
-scrcpy-rs --tcpip 192.168.1.10:5555    # Wireless ADB
+scrcpy-rs --tcpip                      # Auto-switch plugged USB device to Wi-Fi TCP/IP (:5555)
+scrcpy-rs --tcpip 192.168.1.10         # Connect over Wi-Fi (default :5555; prefix + to force reconnect)
+scrcpy-rs --pair 192.168.1.10:37123 123456    # Android 11+ Wireless Debugging pair (cable-free)
+scrcpy-rs -d                           # Select USB device when both USB & Wi-Fi are connected
+scrcpy-rs -e                           # Select Wi-Fi/TCP-IP device when both are connected
+scrcpy-rs --mdns                       # Discover Android 11+ wireless ADB services on LAN
+scrcpy-rs --tunnel-host 127.0.0.1 --tunnel-port 27183  # Remote ADB / SSH / Tailscale tunnel
+scrcpy-rs --list-encoders              # Show phone video & audio encoders
 scrcpy-rs --record out.ivf             # Save raw video stream
 scrcpy-rs --fetch-server               # Pre-download & SHA-256 verify scrcpy-server-v5.2
 scrcpy-rs --list-devices               # List connected ADB devices

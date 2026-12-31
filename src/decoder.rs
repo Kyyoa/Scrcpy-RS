@@ -95,21 +95,62 @@ pub fn has_vaapi_device() -> bool {
     Path::new("/dev/dri/renderD128").exists()
 }
 
-pub fn resolve_auto_codec(choice: VideoCodecChoice, hwdec: HwDecMode) -> VideoCodecChoice {
+pub fn vaapi_profiles() -> (bool, bool) {
+    if !has_vaapi_device() {
+        return (false, false);
+    }
+    let Ok(out) = scrubbed_command("vainfo").output() else {
+        return (false, false);
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let vp9 = txt.contains("VAProfileVP9Profile0") && txt.contains("VAEntrypointVLD");
+    let vp8 = txt.contains("VAProfileVP8Version0_3") && txt.contains("VAEntrypointVLD");
+    (vp9, vp8)
+}
+
+pub fn pick_best_codec(
+    choice: VideoCodecChoice,
+    hwdec: HwDecMode,
+    device_codecs: &[String],
+) -> VideoCodecChoice {
     if choice != VideoCodecChoice::Auto {
         return choice;
     }
-    if hwdec != HwDecMode::Disabled && has_vaapi_device() {
-        // Check if ffmpeg lists vp9_vaapi or vaapi decode capability; on Fedora 44
-        // Intel JasperLake, VP9 decodes cleanly on silicon via VA-API.
-        if let Ok(out) = scrubbed_command("vainfo").output() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if txt.contains("VAProfileVP9Profile0") && txt.contains("VAEntrypointVLD") {
-                return VideoCodecChoice::Vp9;
-            }
+    let (vaapi_vp9, vaapi_vp8) = if hwdec != HwDecMode::Disabled {
+        vaapi_profiles()
+    } else {
+        (false, false)
+    };
+    let has = |name: &str| device_codecs.iter().any(|c| c == name);
+
+    if !device_codecs.is_empty() {
+        if vaapi_vp9 && has("vp9") {
+            return VideoCodecChoice::Vp9;
+        }
+        if vaapi_vp8 && has("vp8") {
+            return VideoCodecChoice::Vp8;
+        }
+        if has("h264") {
+            return VideoCodecChoice::H264;
+        }
+        if has("vp9") {
+            return VideoCodecChoice::Vp9;
+        }
+        if has("vp8") {
+            return VideoCodecChoice::Vp8;
+        }
+        if has("av1") {
+            return VideoCodecChoice::Av1;
         }
     }
-    VideoCodecChoice::H264
+
+    if vaapi_vp9 {
+        VideoCodecChoice::Vp9
+    } else if vaapi_vp8 {
+        VideoCodecChoice::Vp8
+    } else {
+        VideoCodecChoice::H264
+    }
 }
 
 fn ffmpeg_decoder_args(codec: StreamCodec, hwdec: HwDecMode) -> Vec<String> {

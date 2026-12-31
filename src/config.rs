@@ -82,12 +82,22 @@ impl TunnelMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSelect {
+    Any,
+    Usb,
+    TcpIp,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Run,
     Help,
     Version,
     ListDevices,
+    ListMdns,
+    ListEncoders,
+    Pair { endpoint: String, code: String },
     FetchServer,
 }
 
@@ -95,11 +105,17 @@ pub enum Action {
 pub struct Config {
     pub action: Action,
     pub serial: Option<String>,
-    pub tcpip: Option<String>,
+    pub device_select: DeviceSelect,
+    /// `None`: disabled; `Some(None)`: auto-switch USB device to TCP/IP;
+    /// `Some(Some(ep))`: connect to explicit IP[:PORT] (leading `+` forces reconnect).
+    pub tcpip: Option<Option<String>>,
     pub server_path: Option<PathBuf>,
     pub codec: VideoCodecChoice,
+    pub video_encoder: Option<String>,
     pub hwdec: HwDecMode,
     pub tunnel: TunnelMode,
+    pub tunnel_host: Option<String>,
+    pub tunnel_port: Option<u16>,
     pub max_size: u16,
     pub bit_rate: u32,
     pub max_fps: u32,
@@ -111,6 +127,7 @@ pub struct Config {
     pub turn_screen_off: bool,
     pub power_on: bool,
     pub power_off_on_close: bool,
+    pub cleanup: bool,
     pub no_window: bool,
     pub crop: Option<String>,
     pub new_display: Option<String>,
@@ -135,14 +152,18 @@ impl Default for Config {
         Self {
             action: Action::Run,
             serial: env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty()),
+            device_select: DeviceSelect::Any,
             tcpip: None,
             server_path: env::var("SCRCPY_SERVER_PATH")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             codec: VideoCodecChoice::Auto,
+            video_encoder: None,
             hwdec: HwDecMode::Auto,
             tunnel: TunnelMode::Reverse,
+            tunnel_host: None,
+            tunnel_port: None,
             max_size: 1280,
             bit_rate: 4_000_000,
             max_fps: 60,
@@ -154,6 +175,7 @@ impl Default for Config {
             turn_screen_off: false,
             power_on: true,
             power_off_on_close: false,
+            cleanup: true,
             no_window: false,
             crop: None,
             new_display: None,
@@ -292,10 +314,15 @@ impl Config {
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut cfg = Self::default();
         cfg.apply_ini_file()?;
-        let mut it = args.into_iter();
-        let _prog = it.next();
+        let mut args_vec: Vec<String> = args.into_iter().collect();
+        if !args_vec.is_empty() {
+            args_vec.remove(0);
+        }
+        let mut idx = 0usize;
 
-        while let Some(arg) = it.next() {
+        while idx < args_vec.len() {
+            let arg = args_vec[idx].clone();
+            idx += 1;
             if let Some((flag, val)) = split_long_eq(&arg) {
                 cfg.apply_value_flag(flag, val)?;
                 continue;
@@ -313,15 +340,42 @@ impl Config {
                     cfg.action = Action::ListDevices;
                     return Ok(cfg);
                 }
+                "--mdns" => {
+                    cfg.action = Action::ListMdns;
+                    return Ok(cfg);
+                }
+                "--list-encoders" => {
+                    cfg.action = Action::ListEncoders;
+                    return Ok(cfg);
+                }
+                "--pair" => {
+                    let endpoint = next_slice_val(&args_vec, &mut idx, "--pair")?;
+                    let code = next_slice_val(&args_vec, &mut idx, "--pair <code>")?;
+                    cfg.action = Action::Pair { endpoint, code };
+                    return Ok(cfg);
+                }
                 "--fetch-server" => {
                     cfg.action = Action::FetchServer;
                     return Ok(cfg);
+                }
+                "-d" | "--select-usb" => cfg.device_select = DeviceSelect::Usb,
+                "-e" | "--select-tcpip" => cfg.device_select = DeviceSelect::TcpIp,
+                "--tcpip" => {
+                    if let Some(next) = args_vec.get(idx)
+                        && !next.starts_with('-')
+                    {
+                        cfg.tcpip = Some(Some(next.clone()));
+                        idx += 1;
+                    } else {
+                        cfg.tcpip = Some(None);
+                    }
                 }
                 "-v" | "--verbose" => cfg.verbose = true,
                 "--audio" => cfg.audio = true,
                 "--no-audio" => cfg.audio = false,
                 "-n" | "--no-control" => cfg.control = false,
                 "--no-clipboard" => cfg.clipboard_autosync = false,
+                "--no-cleanup" => cfg.cleanup = false,
                 "-w" | "--stay-awake" => cfg.stay_awake = true,
                 "-t" | "--show-touches" => cfg.show_touches = true,
                 "-S" | "--turn-screen-off" => cfg.turn_screen_off = true,
@@ -332,47 +386,83 @@ impl Config {
                 "--force-adb-forward" => cfg.tunnel = TunnelMode::Forward,
                 "--no-adb" => cfg.no_adb = true,
                 "--no-fps-title" => cfg.show_fps_title = false,
-                "-s" | "--serial" => cfg.apply_value_flag("--serial", &next_val(&mut it, &arg)?)?,
-                "--tcpip" => cfg.apply_value_flag("--tcpip", &next_val(&mut it, &arg)?)?,
-                "--server-path" => {
-                    cfg.apply_value_flag("--server-path", &next_val(&mut it, &arg)?)?
+                "-s" | "--serial" => {
+                    cfg.apply_value_flag("--serial", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
+                "--server-path" => cfg.apply_value_flag(
+                    "--server-path",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
                 "--codec" | "--video-codec" => {
-                    cfg.apply_value_flag("--codec", &next_val(&mut it, &arg)?)?
+                    cfg.apply_value_flag("--codec", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--hwdec" => cfg.apply_value_flag("--hwdec", &next_val(&mut it, &arg)?)?,
-                "--tunnel" => cfg.apply_value_flag("--tunnel", &next_val(&mut it, &arg)?)?,
-                "-m" | "--max-size" => {
-                    cfg.apply_value_flag("--max-size", &next_val(&mut it, &arg)?)?
+                "--video-encoder" => cfg.apply_value_flag(
+                    "--video-encoder",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--hwdec" => {
+                    cfg.apply_value_flag("--hwdec", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "-b" | "--bit-rate" | "--video-bit-rate" => {
-                    cfg.apply_value_flag("--bit-rate", &next_val(&mut it, &arg)?)?
+                "--tunnel" => {
+                    cfg.apply_value_flag("--tunnel", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--max-fps" => cfg.apply_value_flag("--max-fps", &next_val(&mut it, &arg)?)?,
-                "--crop" => cfg.apply_value_flag("--crop", &next_val(&mut it, &arg)?)?,
-                "--new-display" => {
-                    cfg.apply_value_flag("--new-display", &next_val(&mut it, &arg)?)?
+                "--tunnel-host" => cfg.apply_value_flag(
+                    "--tunnel-host",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--tunnel-port" => cfg.apply_value_flag(
+                    "--tunnel-port",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "-m" | "--max-size" => cfg
+                    .apply_value_flag("--max-size", &next_slice_val(&args_vec, &mut idx, &arg)?)?,
+                "-b" | "--bit-rate" | "--video-bit-rate" => cfg
+                    .apply_value_flag("--bit-rate", &next_slice_val(&args_vec, &mut idx, &arg)?)?,
+                "--max-fps" => {
+                    cfg.apply_value_flag("--max-fps", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--vd-name" => cfg.apply_value_flag("--vd-name", &next_val(&mut it, &arg)?)?,
-                "--start-app" => cfg.apply_value_flag("--start-app", &next_val(&mut it, &arg)?)?,
-                "--display-id" => {
-                    cfg.apply_value_flag("--display-id", &next_val(&mut it, &arg)?)?
+                "--crop" => {
+                    cfg.apply_value_flag("--crop", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--capture-orientation" | "--orientation" => {
-                    cfg.apply_value_flag("--orientation", &next_val(&mut it, &arg)?)?
+                "--new-display" => cfg.apply_value_flag(
+                    "--new-display",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--vd-name" => {
+                    cfg.apply_value_flag("--vd-name", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "-r" | "--record" => cfg.apply_value_flag("--record", &next_val(&mut it, &arg)?)?,
+                "--start-app" => cfg.apply_value_flag(
+                    "--start-app",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--display-id" => cfg.apply_value_flag(
+                    "--display-id",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--capture-orientation" | "--orientation" => cfg.apply_value_flag(
+                    "--orientation",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "-r" | "--record" => {
+                    cfg.apply_value_flag("--record", &next_slice_val(&args_vec, &mut idx, &arg)?)?
+                }
                 "--title" | "--window-title" => {
-                    cfg.apply_value_flag("--title", &next_val(&mut it, &arg)?)?
+                    cfg.apply_value_flag("--title", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--port" => cfg.apply_value_flag("--port", &next_val(&mut it, &arg)?)?,
-                "--connect" => cfg.apply_value_flag("--connect", &next_val(&mut it, &arg)?)?,
-                "--max-frames" => {
-                    cfg.apply_value_flag("--max-frames", &next_val(&mut it, &arg)?)?
+                "--port" => {
+                    cfg.apply_value_flag("--port", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
-                "--video-codec-options" => {
-                    cfg.apply_value_flag("--video-codec-options", &next_val(&mut it, &arg)?)?
+                "--connect" => {
+                    cfg.apply_value_flag("--connect", &next_slice_val(&args_vec, &mut idx, &arg)?)?
                 }
+                "--max-frames" => cfg.apply_value_flag(
+                    "--max-frames",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
+                "--video-codec-options" => cfg.apply_value_flag(
+                    "--video-codec-options",
+                    &next_slice_val(&args_vec, &mut idx, &arg)?,
+                )?,
                 other if other.starts_with("-m") && other.len() > 2 => {
                     cfg.apply_value_flag("--max-size", &other[2..])?;
                 }
@@ -390,11 +480,25 @@ impl Config {
     fn apply_value_flag(&mut self, flag: &str, val: &str) -> Result<()> {
         match flag {
             "--serial" => self.serial = Some(val.to_string()),
-            "--tcpip" => self.tcpip = Some(val.to_string()),
+            "--tcpip" => {
+                if val.is_empty() {
+                    self.tcpip = Some(None);
+                } else {
+                    self.tcpip = Some(Some(val.to_string()));
+                }
+            }
             "--server-path" => self.server_path = Some(PathBuf::from(val)),
             "--codec" | "--video-codec" => self.codec = VideoCodecChoice::parse(val)?,
+            "--video-encoder" => self.video_encoder = Some(val.to_string()),
             "--hwdec" => self.hwdec = HwDecMode::parse(val)?,
             "--tunnel" => self.tunnel = TunnelMode::parse(val)?,
+            "--tunnel-host" => self.tunnel_host = Some(val.to_string()),
+            "--tunnel-port" => {
+                self.tunnel_port = Some(
+                    val.parse()
+                        .map_err(|_| ScrcpyError::Config(format!("invalid tunnel-port '{val}'")))?,
+                )
+            }
             "--max-size" => {
                 self.max_size = val
                     .parse()
@@ -446,9 +550,13 @@ fn split_long_eq(arg: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
-    it.next()
-        .ok_or_else(|| ScrcpyError::Config(format!("flag {flag} requires a value")))
+fn next_slice_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
+    let val = args
+        .get(*idx)
+        .ok_or_else(|| ScrcpyError::Config(format!("flag {flag} requires a value")))?
+        .clone();
+    *idx += 1;
+    Ok(val)
 }
 
 pub fn help_text() -> &'static str {
@@ -460,18 +568,27 @@ pub fn help_text() -> &'static str {
         "USAGE:\n",
         "  scrcpy-rs [OPTIONS]\n",
         "\n",
-        "DEVICE & SERVER:\n",
+        "DEVICE & WIRELESS:\n",
         "  -s, --serial <ID>          Target ADB device serial\n",
-        "      --tcpip <IP:PORT>      Connect device via adb TCP/IP\n",
+        "  -d, --select-usb           Select the single USB-connected device\n",
+        "  -e, --select-tcpip         Select the single Wi-Fi / TCP/IP device\n",
+        "      --tcpip [+<IP[:PORT]>] Auto-switch USB->Wi-Fi (no arg) or connect IP (default :5555)\n",
+        "      --pair <IP:PORT> <PIN> Pair Android 11+ Wireless Debugging (no cable)\n",
+        "      --mdns                 List discovered wireless ADB mDNS services\n",
         "      --list-devices         List connected ADB devices and exit\n",
+        "      --list-encoders        List video/audio encoders on device and exit\n",
         "      --fetch-server         Download & verify scrcpy-server-v5.2 and exit\n",
         "      --server-path <PATH>   Use a local scrcpy-server-v5.2 binary\n",
         "      --tunnel <mode>        reverse (default) | forward\n",
         "      --force-adb-forward    Shorthand for --tunnel forward\n",
+        "      --tunnel-host <HOST>   Remote ADB tunnel host (SSH / Tailscale / remote adb)\n",
+        "      --tunnel-port <PORT>   Override remote tunnel port\n",
         "      --port <PORT>          Local TCP tunnel port (default: 27183)\n",
+        "      --no-cleanup           Keep scrcpy-server.jar on device after exit\n",
         "\n",
         "VIDEO & PERFORMANCE:\n",
-        "      --codec <name>         auto (default) | vp9 | vp8 | h264 | h265 | av1\n",
+        "      --codec <name>         auto (probe device+VA-API) | vp9 | vp8 | h264 | h265 | av1\n",
+        "      --video-encoder <NAME> Force specific Android MediaCodec encoder\n",
         "      --hwdec <mode>         auto (default) | vaapi | disabled\n",
         "  -m, --max-size <PX>        Max video dimension (default: 1280, 0 = native)\n",
         "  -b, --bit-rate <RATE>      Video bit rate, e.g. 4M or 8000K (default: 4M)\n",
@@ -556,5 +673,19 @@ mod tests {
         assert_eq!(cfg.hwdec, HwDecMode::Vaapi);
         assert!(cfg.audio);
         assert!(cfg.vd_desktop_mode);
+
+        let tcp_auto = Config::from_args(["scrcpy-rs".into(), "--tcpip".into(), "-m1024".into()])
+            .unwrap();
+        assert_eq!(tcp_auto.tcpip, Some(None));
+        assert_eq!(tcp_auto.max_size, 1024);
+
+        let tcp_force = Config::from_args([
+            "scrcpy-rs".into(),
+            "--tcpip=+192.168.18.151".into(),
+            "-e".into(),
+        ])
+        .unwrap();
+        assert_eq!(tcp_force.tcpip, Some(Some("+192.168.18.151".into())));
+        assert_eq!(tcp_force.device_select, DeviceSelect::TcpIp);
     }
 }
